@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react'
 import axios from 'axios'
 import FileList from './components/FileList'
 import UploadButton from './components/UploadButton'
+import DownloadProgress from './components/DownloadProgress'
 import './App.css'
 
 export interface FileItem {
@@ -10,6 +11,14 @@ export interface FileItem {
   is_directory: boolean
   size: number
   modified: number
+}
+
+interface DownloadState {
+  fileName: string
+  downloadedBytes: number
+  totalBytes: number
+  speed: number
+  abortController: AbortController
 }
 
 const API_BASE = import.meta.env.VITE_API_URL || '/api'
@@ -21,6 +30,7 @@ function App() {
   const [error, setError] = useState<string | null>(null)
   const [newFolderName, setNewFolderName] = useState('')
   const [showNewFolder, setShowNewFolder] = useState(false)
+  const [downloadState, setDownloadState] = useState<DownloadState | null>(null)
 
   const fetchFiles = async (path: string = '') => {
     setLoading(true)
@@ -66,12 +76,69 @@ function App() {
   }
 
   const handleDownload = async (filePath: string, fileName: string) => {
+    const abortController = new AbortController()
+
     try {
-      const response = await axios.get(`${API_BASE}/download/${filePath}`, {
-        responseType: 'blob'
+      const response = await fetch(`${API_BASE}/download/${filePath}`, {
+        signal: abortController.signal
       })
 
-      const url = window.URL.createObjectURL(new Blob([response.data]))
+      if (!response.ok) {
+        throw new Error(`HTTP error! status: ${response.status}`)
+      }
+
+      const contentLength = response.headers.get('content-length')
+      const totalBytes = contentLength ? parseInt(contentLength, 10) : 0
+
+      if (!response.body) {
+        throw new Error('ReadableStream not supported')
+      }
+
+      // Initialize download state
+      setDownloadState({
+        fileName,
+        downloadedBytes: 0,
+        totalBytes,
+        speed: 0,
+        abortController
+      })
+
+      const reader = response.body.getReader()
+      const chunks: Uint8Array[] = []
+      let downloadedBytes = 0
+      let lastTime = Date.now()
+      let lastBytes = 0
+
+      while (true) {
+        const { done, value } = await reader.read()
+
+        if (done) break
+
+        chunks.push(value)
+        downloadedBytes += value.length
+
+        // Calculate speed every 500ms
+        const now = Date.now()
+        const timeDiff = (now - lastTime) / 1000 // seconds
+
+        if (timeDiff >= 0.5) {
+          const bytesDiff = downloadedBytes - lastBytes
+          const speed = bytesDiff / timeDiff // bytes per second
+
+          setDownloadState(prev => prev ? {
+            ...prev,
+            downloadedBytes,
+            speed
+          } : null)
+
+          lastTime = now
+          lastBytes = downloadedBytes
+        }
+      }
+
+      // Create blob and trigger download
+      const blob = new Blob(chunks)
+      const url = window.URL.createObjectURL(blob)
       const link = document.createElement('a')
       link.href = url
       link.setAttribute('download', fileName)
@@ -79,9 +146,25 @@ function App() {
       link.click()
       link.remove()
       window.URL.revokeObjectURL(url)
+
+      // Clear download state after a brief delay
+      setTimeout(() => setDownloadState(null), 2000)
+
     } catch (err) {
-      alert('Failed to download file')
-      console.error(err)
+      if (err instanceof Error && err.name === 'AbortError') {
+        console.log('Download cancelled by user')
+      } else {
+        alert('Failed to download file')
+        console.error(err)
+      }
+      setDownloadState(null)
+    }
+  }
+
+  const handleCancelDownload = () => {
+    if (downloadState) {
+      downloadState.abortController.abort()
+      setDownloadState(null)
     }
   }
 
@@ -201,6 +284,16 @@ function App() {
           />
         )}
       </div>
+
+      {downloadState && (
+        <DownloadProgress
+          fileName={downloadState.fileName}
+          downloadedBytes={downloadState.downloadedBytes}
+          totalBytes={downloadState.totalBytes}
+          speed={downloadState.speed}
+          onCancel={handleCancelDownload}
+        />
+      )}
     </div>
   )
 }
